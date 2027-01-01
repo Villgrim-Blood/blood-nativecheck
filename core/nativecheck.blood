@@ -1,0 +1,257 @@
+namespace nativecheck
+
+// Native parser for the bounded literal subset used by package.blood.
+// The JS transport supplies lexical tokens with exact source coordinates;
+// this core, not the transport, decides which Ffi/Link paths are declarations.
+struct Token { kind: str, loc: str, text: str }
+struct Field { name: str, start: u64, end: u64 }
+struct Row { section: str, kind: str, loc: str, path: str, status: str }
+struct Report { name: str, rows: Vec<Row> }
+
+fn tok_is(t: Token, value: str) -> bool {
+    t.kind != "S" && t.text == value
+}
+
+fn closer(t: Token) -> str {
+    if tok_is(t, "{") { return "}" }
+    if tok_is(t, "[") { return "]" }
+    ""
+}
+
+// Return the exclusive end of a balanced record/list. Strings are never punctuation.
+fn balanced(ts: Vec<Token>, start: u64) -> u64 {
+    let stack: Vec<str> = []
+    for i in start..ts.len() {
+        let c = closer(ts[i])
+        if c != "" {
+            if stack.len() >= 64 { return 0 }
+            stack.push(move c)
+        } else if tok_is(ts[i], "}") || tok_is(ts[i], "]") {
+            if stack.len() == 0 { return 0 }
+            let want = stack.pop() ?? ""
+            if want != ts[i].text { return 0 }
+            if stack.len() == 0 { return i + 1 }
+        }
+    }
+    0
+}
+
+fn value_end(ts: Vec<Token>, start: u64) -> u64 {
+    if start >= ts.len() { return 0 }
+    if tok_is(ts[start], "[") { return balanced(ts, start) }
+    if ts[start].kind == "S" { return start + 1 }
+    let i = start
+    if tok_is(ts[i], ".") { i += 1 }
+    if i >= ts.len() || ts[i].kind != "W" { return 0 }
+    i += 1
+    if i < ts.len() && tok_is(ts[i], "{") { return balanced(ts, i) }
+    i
+}
+
+fn same_line(a: Token, b: Token) -> bool {
+    let x = std.text.split(a.loc, ":")
+    let y = std.text.split(b.loc, ":")
+    x[0] == y[0]
+}
+
+fn get_fields(ts: Vec<Token>, open: u64, end: u64) -> Option<Vec<Field>> {
+    if open >= end || end > ts.len() || !tok_is(ts[open], "{") || !tok_is(ts[end - 1], "}") { return .None }
+    let fs: Vec<Field> = []
+    let i = open + 1
+    while i < end - 1 {
+        if i + 2 >= end || ts[i].kind != "W" || !tok_is(ts[i + 1], ":") { return .None }
+        let next = value_end(ts, i + 2)
+        if next == 0 || next > end - 1 { return .None }
+        for f in fs {
+            if f.name == ts[i].text { return .None }
+        }
+        fs.push(Field { name: ts[i].text.clone(), start: i + 2, end: next })
+        i = next
+        if i < end - 1 {
+            if tok_is(ts[i], ",") { i += 1 }
+            else if same_line(ts[i - 1], ts[i]) { return .None }
+        }
+    }
+    .Some(fs)
+}
+
+fn find_field(fs: Vec<Field>, name: str) -> Option<Field> {
+    for f in fs {
+        if f.name == name { return .Some(Field { name: f.name.clone(), start: f.start, end: f.end }) }
+    }
+    .None
+}
+
+fn path_kind(field: str) -> bool {
+    field == "c_sources" || field == "include_dirs" || field == "lib_dirs"
+}
+
+fn section_name(name: str) -> bool {
+    name == "common" || name == "linux" || name == "macos" || name == "windows"
+}
+
+fn target_name(name: str) -> bool {
+    name == "apple" || name == "linux" || name == "macos" || name == "windows" ||
+    name == "wasm" || name == "ios" || name == "maccatalyst" || name == "tvos" ||
+    name == "visionos" || name == "watchos" || name == "android"
+}
+
+fn source_extension(path: str) -> bool {
+    path.ends_with(".c") || path.ends_with(".m") || path.ends_with(".cc") ||
+    path.ends_with(".cp") || path.ends_with(".cpp") || path.ends_with(".cxx") ||
+    path.ends_with(".c++") || path.ends_with(".mm") || path.ends_with(".C") || path.ends_with(".S")
+}
+
+fn path_status(path: str, kind: str) -> str {
+    if path == "" || path.contains("\\") || path.contains(":") || path.contains("$") || path.contains("*") || path.contains("?") || path.starts_with("~") || path.starts_with("-") || path.contains("@") || path.contains(",") || path.contains(" ") {
+        return "unsafe-path"
+    }
+    if path.starts_with("/") {
+        if kind == "c_sources" { return "unsafe-path" }
+        return "unchecked-absolute-directory"
+    }
+    for segment in std.text.split(path, "/") {
+        if segment == ".." || segment == "" { return "unsafe-path" }
+    }
+    if kind == "c_sources" && !source_extension(path) { return "unsupported-extension" }
+    "candidate"
+}
+
+fn list_rows(ts: Vec<Token>, f: Field, section: str) -> Option<Vec<Row>> {
+    if f.end <= f.start + 1 || !tok_is(ts[f.start], "[") || !tok_is(ts[f.end - 1], "]") { return .None }
+    let rows: Vec<Row> = []
+    let i = f.start + 1
+    while i < f.end - 1 {
+        if ts[i].kind != "S" { return .None }
+        let p = ts[i].text.clone()
+        let status = path_status(p, f.name)
+        rows.push(Row { section: section.clone(), kind: f.name.clone(), loc: ts[i].loc.clone(), path: move p, status: move status })
+        i += 1
+        if i < f.end - 1 {
+            if tok_is(ts[i], ",") { i += 1 }
+            else if same_line(ts[i - 1], ts[i]) { return .None }
+        }
+    }
+    .Some(rows)
+}
+
+// Supports Ffi directly or wrapped as .Some { value: Ffi { ... } }.
+fn expand_ffi(ts: Vec<Token>, ff: Field) -> Option<Vec<Field>> {
+    if ff.end == ff.start + 2 && tok_is(ts[ff.start], ".") && tok_is(ts[ff.start + 1], "None") {
+        return .Some([])
+    }
+    if ff.end >= ff.start + 3 && tok_is(ts[ff.start], "Ffi") {
+        return get_fields(ts, ff.start + 1, ff.end)
+    }
+    if ff.end >= ff.start + 5 && tok_is(ts[ff.start], ".") && tok_is(ts[ff.start + 1], "Some") {
+        let wrap = get_fields(ts, ff.start + 2, ff.end)
+        let .Some(wf) = wrap else { return .None }
+        if wf.len() != 1 { return .None }
+        let .Some(inner) = find_field(wf, "value") else { return .None }
+        if inner.end < inner.start + 3 || !tok_is(ts[inner.start], "Ffi") { return .None }
+        return get_fields(ts, inner.start + 1, inner.end)
+    }
+    .None
+}
+
+fn collect_link(ts: Vec<Token>, link: Field, default_section: str, allow_target: bool) -> Option<Vec<Row>> {
+    if link.end < link.start + 3 || !tok_is(ts[link.start], "Link") { return .None }
+    let .Some(lf) = get_fields(ts, link.start + 1, link.end) else { return .None }
+    let section = default_section.clone()
+    if find_field(lf, "target") is .Some(tf) {
+        if !allow_target || tf.end != tf.start + 1 || ts[tf.start].kind != "S" || !target_name(ts[tf.start].text) { return .None }
+        section = ts[tf.start].text.clone()
+    }
+    let rows: Vec<Row> = []
+    for f in lf {
+        if path_kind(f.name) {
+            let .Some(rs) = list_rows(ts, f, section) else { return .None }
+            for r in rs {
+                rows.push(Row { section: r.section.clone(), kind: r.kind.clone(), loc: r.loc.clone(), path: r.path.clone(), status: r.status.clone() })
+            }
+        } else if f.name != "c_flags" && f.name != "ld_flags" && f.name != "libs" && f.name != "frameworks" && f.name != "target" { return .None }
+    }
+    .Some(rows)
+}
+
+fn collect_links(ts: Vec<Token>, list: Field) -> Option<Vec<Row>> {
+    if list.end <= list.start + 1 || !tok_is(ts[list.start], "[") || !tok_is(ts[list.end - 1], "]") { return .None }
+    let rows: Vec<Row> = []
+    let i = list.start + 1
+    while i < list.end - 1 {
+        let end = value_end(ts, i)
+        if end == 0 || end > list.end - 1 { return .None }
+        let lf = Field { name: "links", start: i, end }
+        let .Some(rs) = collect_link(ts, lf, "common", true) else { return .None }
+        for r in rs {
+            rows.push(Row { section: r.section.clone(), kind: r.kind.clone(), loc: r.loc.clone(), path: r.path.clone(), status: r.status.clone() })
+        }
+        i = end
+        if i < list.end - 1 {
+            if tok_is(ts[i], ",") { i += 1 }
+            else if same_line(ts[i - 1], ts[i]) { return .None }
+        }
+    }
+    .Some(rows)
+}
+
+fn parse(ts: Vec<Token>) -> Option<Report> {
+    if ts.len() < 3 || !tok_is(ts[0], "Package") || balanced(ts, 1) != ts.len() { return .None }
+    let .Some(fs) = get_fields(ts, 1, ts.len()) else { return .None }
+    let .Some(n) = find_field(fs, "name") else { return .None }
+    if n.end != n.start + 1 || ts[n.start].kind != "S" || ts[n.start].text == "" { return .None }
+    let name = ts[n.start].text.clone()
+    let rows: Vec<Row> = []
+    let .Some(ff) = find_field(fs, "ffi") else { return .Some(Report { name: move name, rows: move rows }) }
+    let .Some(ffi) = expand_ffi(ts, ff) else { return .None }
+    for link in ffi {
+        if section_name(link.name) || link.name == "links" {
+            let result = if link.name == "links" { collect_links(ts, link) } else { collect_link(ts, link, link.name, false) }
+            let .Some(rs) = result else { return .None }
+            for r in rs {
+                rows.push(Row { section: r.section.clone(), kind: r.kind.clone(), loc: r.loc.clone(), path: r.path.clone(), status: r.status.clone() })
+            }
+        } else if link.name != "symbols" && link.name != "archives" { return .None }
+    }
+    .Some(Report { name: move name, rows: move rows })
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1600000)?.to_str()?
+    let lines = std.text.split(input, "\n")
+    let ts: Vec<Token> = []
+    let ended = false
+    for line in lines {
+        if line == "END" && !ended { ended = true }
+        else if line == "" && ended {}
+        else {
+            if ended || ts.len() >= 30000 { return 2 }
+            let cols = std.text.split(line, "\t")
+            if cols.len() != 3 || cols[1] == "" || (cols[0] != "W" && cols[0] != "S" && cols[0] != "P") { return 2 }
+            ts.push(Token { kind: cols[0].clone(), loc: cols[1].clone(), text: cols[2].clone() })
+        }
+    }
+    if !ended { return 2 }
+    let .Some(report) = parse(ts) else { return 2 }
+    std.sys.Stdio.write_out("PACKAGE\t")?
+    std.sys.Stdio.write_out(report.name)?
+    std.sys.Stdio.write_out("\n")?
+    for row in report.rows {
+        std.sys.Stdio.write_out("${row.section}\t${row.kind}\t${row.loc}\t${row.path}\t${row.status}\n")?
+    }
+    0
+}
+
+test "source extensions are explicit" {
+    assert source_extension("src/a.c")
+    assert source_extension("src/a.S")
+    assert !source_extension("src/a.rc")
+    assert !source_extension("src/a.txt")
+}
+test "relative path policy" {
+    assert path_status("native/main.c", "c_sources") == "candidate"
+    assert path_status("../secrets.c", "c_sources") == "unsafe-path"
+    assert path_status("/usr/include", "include_dirs") == "unchecked-absolute-directory"
+    assert path_status("C:/x.c", "c_sources") == "unsafe-path"
+    assert path_status("native/app.rc", "c_sources") == "unsupported-extension"
+}

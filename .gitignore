@@ -1,0 +1,4 @@
+/build/
+/.toolchains/
+.blood/
+*.tmp

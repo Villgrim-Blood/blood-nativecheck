@@ -1,0 +1,6 @@
+Package {
+  name: "nativecheck_core"
+  src: "core"
+  entry: "nativecheck.main"
+  caps: [.Stdio]
+}
